@@ -27,35 +27,92 @@ jobs:
         run: |
           set -euo pipefail
 
-          ZIP_FILE="$(find . -maxdepth 3 -type f -iname '*.zip'             ! -path './.git/*' | head -n 1)"
-
+          ZIP_FILE="$(find . -maxdepth 3 -type f -iname '*.zip' ! -path './.git/*' | head -n 1)"
           if [ -z "$ZIP_FILE" ]; then
-            echo "::error::Aucun fichier ZIP trouvé. Dépose l'archive du projet à la racine du dépôt GitHub."
+            echo "::error::Aucun ZIP trouvé à la racine ou dans les sous-dossiers."
             exit 1
           fi
 
-          echo "Archive détectée : $ZIP_FILE"
           mkdir -p extracted-project
           unzip -q "$ZIP_FILE" -d extracted-project
 
-          SETTINGS_FILE="$(find extracted-project -type f \(             -name 'settings.gradle' -o -name 'settings.gradle.kts'           \) -print -quit)"
-
+          SETTINGS_FILE="$(find extracted-project -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) -print -quit)"
           if [ -z "$SETTINGS_FILE" ]; then
-            echo "::error::L'archive ne contient pas settings.gradle ou settings.gradle.kts."
-            echo "Contenu extrait :"
-            find extracted-project -maxdepth 4 -type f | head -n 100
+            echo "::error::Le ZIP ne contient pas settings.gradle ou settings.gradle.kts."
             exit 1
           fi
 
           PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
-
-          if [ ! -f "$PROJECT_DIR/build.gradle" ] && [ ! -f "$PROJECT_DIR/build.gradle.kts" ]; then
-            echo "::error::Le dossier Gradle trouvé ne contient pas build.gradle ou build.gradle.kts."
-            exit 1
-          fi
-
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Projet Gradle trouvé dans : $PROJECT_DIR"
+          echo "Projet Gradle : $PROJECT_DIR"
+
+      - name: Align Java and Kotlin targets to Java 17
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          import os
+          from pathlib import Path
+
+          root = Path(os.environ["PROJECT_DIR"])
+          candidates = [
+              root / "app" / "build.gradle.kts",
+              root / "app" / "build.gradle",
+          ]
+          build_file = next((p for p in candidates if p.is_file()), None)
+
+          if build_file is None:
+              matches = list(root.glob("*/build.gradle.kts")) + list(root.glob("*/build.gradle"))
+              if not matches:
+                  raise SystemExit("Aucun fichier build.gradle(.kts) trouvé dans le module app.")
+              build_file = matches[0]
+
+          content = build_file.read_text(encoding="utf-8")
+          marker = "OHM_GITHUB_ACTIONS_JVM17_FIX"
+          if marker in content:
+              print(f"Configuration Java 17 déjà présente dans {build_file}")
+              raise SystemExit(0)
+
+          if build_file.suffix == ".kts":
+              patch = f"""
+
+          // {marker}: align Java and Kotlin bytecode targets for CI.
+          android {{
+              compileOptions {{
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }}
+          }}
+
+          tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {{
+              kotlinOptions {{
+                  jvmTarget = "17"
+              }}
+          }}
+          """
+          else:
+              patch = f"""
+
+          // {marker}: align Java and Kotlin bytecode targets for CI.
+          android {{
+              compileOptions {{
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }}
+          }}
+
+          tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {{
+              kotlinOptions {{
+                  jvmTarget = "17"
+              }}
+          }}
+          """
+
+          build_file.write_text(content.rstrip() + patch + "\n", encoding="utf-8")
+          print(f"Configuration Java/Kotlin 17 ajoutée dans {build_file}")
+          PY
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -78,7 +135,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Surveillance-debug-APK
-          path: |
-            ${{ steps.project.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
+          path: ${{ steps.project.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
